@@ -75,3 +75,6 @@ DerivedDataCache/*
 
 # ficsit.app listing text: kept locally
 LISTING.md
+
+# Claude Code notes for this mod: kept locally (machine paths, working history)
+CLAUDE.md
