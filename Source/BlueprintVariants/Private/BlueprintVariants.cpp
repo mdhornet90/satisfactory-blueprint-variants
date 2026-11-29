@@ -1,14 +1,12 @@
-// Blueprint Variants, milestone M1 ("listen only"; ~/satisfactory-homegrown-tools/ROADMAP.md, "Portable in-game
-// blueprint variants"). When a blueprint is saved or its description changes, read its tags and report what the mod
-// *would* generate, as an in-game notification and in FactoryGame.log. Writes nothing.
+// Blueprint Variants (~/satisfactory-homegrown-tools/ROADMAP.md, "Portable in-game blueprint variants").
+// Milestone M2: when a [variants] source is saved in the Blueprint Designer, generate its copies and write them to a
+// scratch folder outside the game (Generate.cpp). A description-only edit just reports (copies' descriptions are M3).
 //
-// It also logs every hooked call (which function, which blueprint), because M1's other job is to find out which
-// game functions fire for which player action:
-//   AFGBlueprintSubsystem::WriteBlueprintToArchive   (serialises the designer's buildables; gives us the row kinds)
-//   AFGBlueprintSubsystem::WriteBlueprintToDisk       (.sbp)
-//   AFGBlueprintSubsystem::WriteBlueprintConfigToDisk (.sbpcfg; the game writes it three times per save)
-//   UFGBlueprintRemoteCallObject::Server_SaveBlueprintInDesigner / Server_SetBlueprintRecordData (the requests)
-// Calls for the same blueprint within Debounce seconds are combined into one event.
+// Triggers (M1 results, single-player): a designer save calls WriteBlueprintToDisk, WriteBlueprintToArchive (which
+// has the buildables, so the row kinds are known) and WriteBlueprintConfigToDisk x2; a description edit in the menu
+// calls only WriteBlueprintConfigToDisk x2. The RCO requests (Server_SaveBlueprintInDesigner, ...) never fire in
+// single-player, so they aren't hooked. Calls for the same blueprint within Debounce seconds are one event.
+// GetSessionBlueprintPath is hooked so the mod's own writes can go to the scratch folder (RedirectBlueprintPath).
 
 #include "BlueprintVariants.h"
 
@@ -16,6 +14,7 @@
 #include "Containers/Ticker.h"
 #include "FGBlueprintSubsystem.h"
 #include "FGFactoryBlueprintTypes.h"
+#include "Generate.h"
 #include "Notify.h"
 #include "Patching/NativeHookManager.h"
 #include "VariantTags.h"
@@ -33,25 +32,28 @@ namespace BlueprintVariants
 		{
 			FString Description;
 			bool bHaveDescription = false;
-			FRows Rows;
+			FRows Rows;            // known when WriteBlueprintToArchive ran, i.e. a designer save
 			TArray<FString> Calls; // which hooks fired, in order (for the log)
 		};
 
 		TMap<FString, FPending> Pending;
-		TWeakObjectPtr<UWorld> PendingWorld;
+		TWeakObjectPtr<AFGBlueprintSubsystem> PendingSubsystem;
 		bool bFlushScheduled = false;
 
 		void Flush();
 
-		FPending& Note(UWorld* World, const FString& Name, const TCHAR* Call)
+		FPending* Note(AFGBlueprintSubsystem* Subsystem, const FBlueprintRecord& Record, const TCHAR* Call)
 		{
-			UE_LOG(LogBlueprintVariants, Log, TEXT("Hook: %s \"%s\""), Call, *Name);
-			if (World)
+			if (bGenerating)
 			{
-				PendingWorld = World;
+				return nullptr; // the mod's own loads/writes
 			}
-			FPending& Entry = Pending.FindOrAdd(Name);
+			UE_LOG(LogBlueprintVariants, Log, TEXT("Hook: %s \"%s\""), Call, *Record.BlueprintName);
+			PendingSubsystem = Subsystem;
+			FPending& Entry = Pending.FindOrAdd(Record.BlueprintName);
 			Entry.Calls.Add(Call);
+			Entry.Description = Record.BlueprintDescription;
+			Entry.bHaveDescription = true;
 			if (!bFlushScheduled)
 			{
 				bFlushScheduled = true;
@@ -61,14 +63,7 @@ namespace BlueprintVariants
 					return false; // one-shot
 				}), Debounce);
 			}
-			return Entry;
-		}
-
-		void NoteRecord(UWorld* World, const FBlueprintRecord& Record, const TCHAR* Call)
-		{
-			FPending& Entry = Note(World, Record.BlueprintName, Call);
-			Entry.Description = Record.BlueprintDescription;
-			Entry.bHaveDescription = true;
+			return &Entry;
 		}
 
 		FRows RowsOf(const TArray<AFGBuildable*>& Buildables)
@@ -90,8 +85,9 @@ namespace BlueprintVariants
 			return Rows;
 		}
 
-		// The report for one blueprint, or empty if there's nothing to say in game (untagged, or a generated copy).
-		FString Report(const FString& Name, const FPending& Entry)
+		// The report for one blueprint (generating if it's a designer save of a usable [variants] source), or empty
+		// if there's nothing to say in game (untagged, or a generated copy).
+		FString Process(AFGBlueprintSubsystem* Subsystem, const FString& Name, const FPending& Entry)
 		{
 			const FTags Tags = ParseTags(Entry.Description);
 			if (Tags.Generated.IsSet())
@@ -108,21 +104,32 @@ namespace BlueprintVariants
 				{
 					Lines.Add(FString::Printf(TEXT("Can't generate from it: %s"), *Plan.Error));
 				}
+				else if (Entry.Rows.bKnown && Subsystem)
+				{
+					const FGenerateReport Report = GenerateToScratch(Subsystem, Name, Entry.Description, Plan);
+					Lines.Add(FString::Printf(TEXT("Wrote %d test cop%s to scratch (not in your menu)%s:"), Report.Written,
+						Report.Written == 1 ? TEXT("y") : TEXT("ies"),
+						Report.Failed ? *FString::Printf(TEXT(", %d failed"), Report.Failed) : TEXT("")));
+					for (const FString& L : Report.Lines)
+					{
+						Lines.Add(FString::Printf(TEXT("  %s"), *L));
+					}
+				}
 				else
 				{
-					Lines.Add(TEXT("Would generate:"));
+					Lines.Add(TEXT("Description changed. Would update the descriptions of:"));
 					for (const FPlannedCopy& Copy : Plan.Copies)
 					{
 						Lines.Add(FString::Printf(TEXT("  %s"), *Copy.Target));
-					}
-					if (Plan.NotRequested.Num() > 0)
-					{
-						Lines.Add(FString::Printf(TEXT("Not requested by the tag: %s"), *FString::Join(Plan.NotRequested, TEXT(", "))));
 					}
 					if (Plan.bAssumedSides)
 					{
 						Lines.Add(TEXT("(Description change only: rows not checked, both sides assumed.)"));
 					}
+				}
+				if (Plan.Error.IsEmpty() && Plan.NotRequested.Num() > 0)
+				{
+					Lines.Add(FString::Printf(TEXT("Not requested by the tag: %s"), *FString::Join(Plan.NotRequested, TEXT(", "))));
 				}
 			}
 			if (Tags.Mirror.IsSet())
@@ -134,7 +141,7 @@ namespace BlueprintVariants
 				return FString();
 			}
 			Lines.Insert(FString::Printf(TEXT("%s saved."), *Name), 0);
-			Lines.Add(TEXT("Test build: nothing was written."));
+			Lines.Add(TEXT("Test build: your blueprint folder wasn't touched."));
 			return FString::Join(Lines, TEXT("\n"));
 		}
 
@@ -143,7 +150,7 @@ namespace BlueprintVariants
 			bFlushScheduled = false;
 			TMap<FString, FPending> Batch = MoveTemp(Pending);
 			Pending.Reset();
-			UWorld* World = PendingWorld.Get();
+			AFGBlueprintSubsystem* Subsystem = PendingSubsystem.Get();
 			for (const TPair<FString, FPending>& It : Batch)
 			{
 				const FPending& Entry = It.Value;
@@ -155,13 +162,13 @@ namespace BlueprintVariants
 				{
 					continue;
 				}
-				const FString Message = Report(It.Key, Entry);
+				const FString Message = Process(Subsystem, It.Key, Entry);
 				if (Message.IsEmpty())
 				{
 					continue;
 				}
 				UE_LOG(LogBlueprintVariants, Log, TEXT("Report:\n%s"), *Message);
-				PushNotification(World, NotificationTitle, Message);
+				PushNotification(Subsystem ? Subsystem->GetWorld() : nullptr, NotificationTitle, Message);
 			}
 		}
 	}
@@ -176,44 +183,36 @@ void FBlueprintVariantsModule::StartupModule()
 		[](const FBlueprintHeader& Header, AFGBlueprintSubsystem* Self, const FBlueprintRecord& Record,
 		   const FTransform& Origin, const TArray<AFGBuildable*>& Buildables, FIntVector Dimensions)
 		{
-			FPending& Entry = Note(Self->GetWorld(), Record.BlueprintName, TEXT("WriteBlueprintToArchive"));
-			Entry.Rows = RowsOf(Buildables);
-			Entry.Description = Record.BlueprintDescription;
-			Entry.bHaveDescription = true;
+			if (FPending* Entry = Note(Self, Record, TEXT("WriteBlueprintToArchive")))
+			{
+				Entry->Rows = RowsOf(Buildables);
+			}
 		});
 
 	SUBSCRIBE_METHOD_AFTER(AFGBlueprintSubsystem::WriteBlueprintToDisk,
 		[](const bool& bOk, AFGBlueprintSubsystem* Self, const FBlueprintRecord& Record)
 		{
-			NoteRecord(Self->GetWorld(), Record, bOk ? TEXT("WriteBlueprintToDisk") : TEXT("WriteBlueprintToDisk(failed)"));
+			Note(Self, Record, bOk ? TEXT("WriteBlueprintToDisk") : TEXT("WriteBlueprintToDisk(failed)"));
 		});
 
 	SUBSCRIBE_METHOD_AFTER(AFGBlueprintSubsystem::WriteBlueprintConfigToDisk,
 		[](const bool& bOk, AFGBlueprintSubsystem* Self, const FBlueprintRecord& Record)
 		{
-			NoteRecord(Self->GetWorld(), Record, bOk ? TEXT("WriteBlueprintConfigToDisk") : TEXT("WriteBlueprintConfigToDisk(failed)"));
+			Note(Self, Record, bOk ? TEXT("WriteBlueprintConfigToDisk") : TEXT("WriteBlueprintConfigToDisk(failed)"));
 		});
 
-	// The requests (diagnostics only: they show which player action started the writes).
-	SUBSCRIBE_METHOD_VIRTUAL_AFTER(UFGBlueprintRemoteCallObject::Server_SaveBlueprintInDesigner_Implementation,
-		GetMutableDefault<UFGBlueprintRemoteCallObject>(),
-		[](UFGBlueprintRemoteCallObject* Self, AFGBuildableBlueprintDesigner* Designer, AFGPlayerController* Controller,
-		   FBlueprintRecord Record, FBlueprintCategoryRecord CategoryRecord, FBlueprintSubCategoryRecord SubCategoryRecord)
+	// The mod's own writes go to RedirectBlueprintPath while it's set (WriteBlueprintToDisk calls this directly).
+	SUBSCRIBE_METHOD(AFGBlueprintSubsystem::GetSessionBlueprintPath,
+		[](auto& Scope, AFGBlueprintSubsystem* Self)
 		{
-			Note(Self->GetWorld(), Record.BlueprintName, TEXT("Server_SaveBlueprintInDesigner"));
-		});
-
-	SUBSCRIBE_METHOD_VIRTUAL_AFTER(UFGBlueprintRemoteCallObject::Server_SetBlueprintRecordData_Implementation,
-		GetMutableDefault<UFGBlueprintRemoteCallObject>(),
-		[](UFGBlueprintRemoteCallObject* Self, const TArray<FBlueprintRecord>& Records)
-		{
-			for (const FBlueprintRecord& Record : Records)
+			if (!RedirectBlueprintPath.IsEmpty())
 			{
-				NoteRecord(Self->GetWorld(), Record, TEXT("Server_SetBlueprintRecordData"));
+				UE_LOG(LogBlueprintVariants, Log, TEXT("GetSessionBlueprintPath redirected to %s"), *RedirectBlueprintPath);
+				Scope.Override(RedirectBlueprintPath);
 			}
 		});
 
-	UE_LOG(LogBlueprintVariants, Log, TEXT("Blueprint Variants (M1, listen only): hooks installed"));
+	UE_LOG(LogBlueprintVariants, Log, TEXT("Blueprint Variants (M2, writes to scratch only): hooks installed"));
 #endif
 }
 

@@ -18,6 +18,38 @@ namespace BlueprintVariants
 		}
 
 		bool IsSide(TCHAR C) { return C == 'L' || C == 'R' || C == 'l' || C == 'r'; }
+
+		// lib.mjs swapWord for left/right: keeps the case pattern (Left->Right, LEFT->RIGHT, left->right);
+		// odd mixes are capitalised.
+		FString SwapLeftRight(const FString& W)
+		{
+			const FString N = W.ToLower() == TEXT("left") ? TEXT("right") : TEXT("left");
+			if (W == W.ToUpper()) return N.ToUpper();
+			if (W == W.ToLower()) return N;
+			return N.Left(1).ToUpper() + N.Mid(1);
+		}
+
+		bool IsWordChar(TCHAR C) { return FChar::IsAlnum(C) || C == '_'; } // JS \w
+
+		// lib.mjs: t.replace(/(<what>\w* on the )(left|right)( side)/i, ...), first match only.
+		// Returns false if there is no such phrase.
+		bool FlipSidePhrase(FString& Text, const TCHAR* What)
+		{
+			const FString Lower = Text.ToLower();
+			const FString Word = What;
+			for (int32 I = Lower.Find(Word); I != INDEX_NONE; I = Lower.Find(Word, ESearchCase::CaseSensitive, ESearchDir::FromStart, I + 1))
+			{
+				int32 J = I + Word.Len();
+				while (J < Lower.Len() && IsWordChar(Lower[J])) ++J;
+				if (Lower.Mid(J, 8) != TEXT(" on the ")) continue;
+				const int32 K = J + 8;
+				const int32 Len = Lower.Mid(K, 4) == TEXT("left") ? 4 : Lower.Mid(K, 5) == TEXT("right") ? 5 : 0;
+				if (Len == 0 || Lower.Mid(K + Len, 5) != TEXT(" side")) continue;
+				Text = Text.Left(K) + SwapLeftRight(Text.Mid(K, Len)) + Text.Mid(K + Len);
+				return true;
+			}
+			return false;
+		}
 	}
 
 	// lib.mjs: TAG = /\s*\[(variants|mirror|generated)(?::\s*([^\]]*?))?\s*\]/gi
@@ -93,6 +125,7 @@ namespace BlueprintVariants
 			return Plan;
 		}
 		const TCHAR A = Name[N - 3], B = Name[N - 1];
+		Plan.SourceCode = Name.Right(3);
 		const FString Base = Name.Left(N - 4);
 
 		// Words: split on whitespace and commas.
@@ -166,9 +199,24 @@ namespace BlueprintVariants
 					Plan.NotRequested.Add(Target);
 					continue;
 				}
-				Plan.Copies.Add({ Target, Code });
+				Plan.Copies.Add({ Target, Code, bFlipIn, bFlipOut });
 			}
 		}
 		return Plan;
+	}
+
+	FString DescribeCopy(const FString& SourceText, const FPlannedCopy& Copy, const FString& SourceCode,
+		const FString& Fingerprint, TArray<FString>& OutWarnings)
+	{
+		FString T = SourceText;
+		if (Copy.bFlipIn && !FlipSidePhrase(T, TEXT("input")))
+		{
+			OutWarnings.Add(TEXT("description has no \"input on the left/right side\" to change"));
+		}
+		if (Copy.bFlipOut && !FlipSidePhrase(T, TEXT("output")))
+		{
+			OutWarnings.Add(TEXT("description has no \"outputs on the left/right side\" to change"));
+		}
+		return FString::Printf(TEXT("%s\r\n\r\n[generated: from %s #%s]"), *T, *SourceCode, *Fingerprint).TrimStartAndEnd();
 	}
 }
