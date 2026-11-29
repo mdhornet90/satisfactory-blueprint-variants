@@ -24,8 +24,9 @@ namespace BlueprintVariants
 		FString SwapLeftRight(const FString& W)
 		{
 			const FString N = W.ToLower() == TEXT("left") ? TEXT("right") : TEXT("left");
-			if (W == W.ToUpper()) return N.ToUpper();
-			if (W == W.ToLower()) return N;
+			// FString's == ignores case, so it can't tell "left" from "LEFT"; that made every copy say LEFT/RIGHT (2026-11-29).
+			if (W.Equals(W.ToUpper(), ESearchCase::CaseSensitive)) return N.ToUpper();
+			if (W.Equals(W.ToLower(), ESearchCase::CaseSensitive)) return N;
 			return N.Left(1).ToUpper() + N.Mid(1);
 		}
 

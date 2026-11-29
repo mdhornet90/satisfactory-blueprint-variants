@@ -26,4 +26,7 @@ namespace BlueprintVariants
 
 	FGenerateReport GenerateToScratch(AFGBlueprintSubsystem* Subsystem, const FString& SourceName, const FString& SourceDescription,
 		const FVariantsPlan& Plan);
+
+	// Destroys pieces the mod spawned in the blueprint world and drops them from the subsystem's list of them.
+	void DestroyBlueprintWorldPieces(AFGBlueprintSubsystem* Subsystem, const TArray<class AFGBuildable*>& Spawned);
 }

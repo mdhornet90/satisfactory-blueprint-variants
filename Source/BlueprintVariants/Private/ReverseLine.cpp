@@ -44,10 +44,21 @@ namespace BlueprintVariants
 			return Prop;
 		}
 
-		// Data-level write, like the Node version (no SetConnection side effects in the blueprint world).
+		// The replicated "is connected" flag that goes with mConnectedComponent (IsConnected() reads it).
+		FBoolProperty* HasConnectedProp()
+		{
+			static FBoolProperty* Prop = FindFProperty<FBoolProperty>(
+				UFGFactoryConnectionComponent::StaticClass(), TEXT("mHasConnectedComponent"));
+			return Prop;
+		}
+
+		// Data-level write, like the Node version (no SetConnection side effects in the blueprint world). The flag
+		// is kept in step: left stale, the game logs "Clearing connection ... with mHasConnectedComponent == true but
+		// did not have a valid ConnectedComponent" for every port the swap disconnected (2026-11-29).
 		void SetConnected(UFGFactoryConnectionComponent* Comp, UFGFactoryConnectionComponent* To)
 		{
 			ConnectedProp()->SetObjectPropertyValue_InContainer(Comp, To);
+			HasConnectedProp()->SetPropertyValue_InContainer(Comp, To != nullptr);
 		}
 
 		// lib.mjs: r.z = w; r.w = -z; then the sign with w >= 0 (yaw +180 for the yaw-only attachments).
@@ -88,9 +99,9 @@ namespace BlueprintVariants
 	FReverseResult ReverseLine(const TArray<AFGBuildable*>& Buildables, ERowKind Kind)
 	{
 		FReverseResult Result;
-		if (!ConnectedProp())
+		if (!ConnectedProp() || !HasConnectedProp())
 		{
-			Result.Error = TEXT("UFGFactoryConnectionComponent::mConnectedComponent not found");
+			Result.Error = TEXT("UFGFactoryConnectionComponent::mConnectedComponent or mHasConnectedComponent not found");
 			return Result;
 		}
 		const TCHAR* ClassTag = Kind == ERowKind::Splitter ? TEXT("ConveyorAttachmentSplitter_C") : TEXT("ConveyorAttachmentMerger_C");

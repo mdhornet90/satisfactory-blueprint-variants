@@ -10,6 +10,7 @@
 
 #include "BlueprintVariants.h"
 
+#include "BlueprintWorldSave.h"
 #include "Buildables/FGBuildable.h"
 #include "Containers/Ticker.h"
 #include "FGBlueprintSubsystem.h"
@@ -107,7 +108,7 @@ namespace BlueprintVariants
 				else if (Entry.Rows.bKnown && Subsystem)
 				{
 					const FGenerateReport Report = GenerateToScratch(Subsystem, Name, Entry.Description, Plan);
-					Lines.Add(FString::Printf(TEXT("Wrote %d test cop%s to scratch (not in your menu)%s:"), Report.Written,
+					Lines.Add(FString::Printf(TEXT("Wrote %d test cop%s to scratch, each checked by reading it back (not in your menu)%s:"), Report.Written,
 						Report.Written == 1 ? TEXT("y") : TEXT("ies"),
 						Report.Failed ? *FString::Printf(TEXT(", %d failed"), Report.Failed) : TEXT("")));
 					for (const FString& L : Report.Lines)
@@ -179,6 +180,8 @@ void FBlueprintVariantsModule::StartupModule()
 #if !WITH_EDITOR
 	using namespace BlueprintVariants;
 
+	InstallBlueprintWorldSaveHooks();
+
 	SUBSCRIBE_METHOD_AFTER(AFGBlueprintSubsystem::WriteBlueprintToArchive,
 		[](const FBlueprintHeader& Header, AFGBlueprintSubsystem* Self, const FBlueprintRecord& Record,
 		   const FTransform& Origin, const TArray<AFGBuildable*>& Buildables, FIntVector Dimensions)
@@ -207,6 +210,11 @@ void FBlueprintVariantsModule::StartupModule()
 		{
 			if (!RedirectBlueprintPath.IsEmpty())
 			{
+				// Call the original first, then override. For a function returning a struct by value, SML 3.12 copies
+				// the result into the caller's return slot by assignment (NativeHookManager.h, ApplyCallUserTypeByValue),
+				// and only the original constructs that slot: overriding without calling it made FString's assignment
+				// free a garbage pointer and crashed the game (2026-11-29).
+				Scope(Self);
 				UE_LOG(LogBlueprintVariants, Log, TEXT("GetSessionBlueprintPath redirected to %s"), *RedirectBlueprintPath);
 				Scope.Override(RedirectBlueprintPath);
 			}
